@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "path-shadow-report"
+version = "0.1.0"
+description = "Read-only POSIX PATH selection and executable shadow reports"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Soumil Makhija"}]
+dependencies = []
+
+[project.scripts]
+path-shadow-report = "path_shadow_report.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

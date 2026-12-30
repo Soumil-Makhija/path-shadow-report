@@ -1,5 +1,7 @@
 """POSIX PATH resolution, physical aliases, and read-only inspection."""
 
+import errno
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -96,6 +98,86 @@ class CoreTests(unittest.TestCase):
         self.assertEqual([entry["state"] for entry in report["entries"]], ["directory", "missing", "not_directory"])
         self.assertEqual(report["missing_count"], 3)
         self.assertTrue(all(command["selected"] is None and not command["matches"] for command in report["commands"]))
+
+    def test_explain_rejections_preserve_lookup_and_never_execute(self):
+        sentinel = self.root / "EXECUTED"
+        content = f"#!/bin/sh\nprintf x > '{sentinel}'\n".encode()
+        plain = self.executable(self.first, content=content)
+        plain.chmod(0o644)
+        folder = self.second / "tool"
+        folder.mkdir()
+        links = self.root / "links"
+        directory_links = self.root / "directory-links"
+        last = self.root / "last"
+        for directory in [links, directory_links, last]:
+            directory.mkdir()
+        (links / "tool").symlink_to(plain)
+        (directory_links / "tool").symlink_to(folder, target_is_directory=True)
+        selected = self.executable(last, content=content)
+        path = ":".join(map(str, [self.first, self.second, links, directory_links, last]))
+        before = [(candidate.read_bytes(), candidate.stat().st_mtime_ns) for candidate in [plain, selected]]
+
+        default = inspect_path(["tool"], path, self.root)
+        explained = inspect_path(["tool"], path, self.root, explain=True)
+
+        self.assertNotIn("rejected", default["commands"][0])
+        tool = explained["commands"][0]
+        self.assertEqual(tool.pop("rejected"), [
+            {"entry_index": 0, "path": str(plain), "reason": "not_executable"},
+            {"entry_index": 1, "path": str(folder), "reason": "not_regular_file"},
+            {"entry_index": 2, "path": str(links / "tool"), "reason": "not_executable"},
+            {"entry_index": 3, "path": str(directory_links / "tool"), "reason": "not_regular_file"},
+        ])
+        self.assertEqual(explained, default)
+        self.assertEqual(tool["selected"], str(selected))
+        self.assertEqual((tool["distinct_matches"], tool["shadowed"], explained["has_issues"]), (1, [], False))
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(before, [(candidate.read_bytes(), candidate.stat().st_mtime_ns) for candidate in [plain, selected]])
+
+    def test_explain_missing_command_retains_rejection_but_skips_broken_link(self):
+        plain = self.executable(self.first, "plain")
+        plain.chmod(0o644)
+        (self.first / "broken").symlink_to(self.root / "absent-target")
+        report = inspect_path(["plain", "broken", "absent"], str(self.first), self.root, explain=True)
+        self.assertEqual(report["commands"][0]["rejected"], [
+            {"entry_index": 0, "path": str(plain), "reason": "not_executable"},
+        ])
+        self.assertEqual([command["rejected"] for command in report["commands"][1:]], [[], []])
+        self.assertTrue(all(command["selected"] is None and not command["matches"] for command in report["commands"]))
+        self.assertEqual((report["missing_count"], report["shadowed_count"], report["has_issues"]), (3, 0, True))
+
+    def test_symlink_loop_error_includes_escaped_candidate_and_errno(self):
+        name = "loop\nname"
+        loop = self.first / name
+        loop.symlink_to(name)
+        self.executable(self.second, name)
+        for explain in [False, True]:
+            with self.subTest(explain=explain):
+                with self.assertRaises(PathError) as caught:
+                    inspect_path([name], f"{self.first}:{self.second}", self.root, explain=explain)
+                message = str(caught.exception)
+                self.assertIn(json.dumps(str(loop), ensure_ascii=True), message)
+                self.assertIn("ELOOP", message)
+                self.assertNotIn("\n", message)
+        self.assertEqual(os.readlink(loop), name)
+
+    def test_filesystem_error_escapes_strerror(self):
+        candidate = self.first / "tool"
+        original_stat = os.stat
+
+        def fail_candidate(path, *args, **kwargs):
+            if os.fspath(path) == str(candidate):
+                raise OSError(errno.EIO, "unsafe\nreason\x1b")
+            return original_stat(path, *args, **kwargs)
+
+        with patch("path_shadow_report.core.os.stat", side_effect=fail_candidate):
+            with self.assertRaises(PathError) as caught:
+                inspect_path(["tool"], str(self.first), self.root)
+        message = str(caught.exception)
+        self.assertIn("EIO", message)
+        self.assertIn(json.dumps("unsafe\nreason\x1b", ensure_ascii=True), message)
+        self.assertNotIn("\n", message)
+        self.assertNotIn("\x1b", message)
 
     def test_environment_path_and_unset_path(self):
         executable = self.executable(self.first, "literal\\name")

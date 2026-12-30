@@ -1,6 +1,7 @@
 """Read-only POSIX executable lookup with physical-file alias detection."""
 
 import errno
+import json
 import os
 from pathlib import Path
 import stat
@@ -21,12 +22,15 @@ def _stat(path: str):
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ENOTDIR):
             return None
-        raise PathError("cannot inspect a PATH directory or candidate") from error
+        code = errno.errorcode.get(error.errno, "unknown error")
+        reason = json.dumps(error.strerror or "filesystem operation failed", ensure_ascii=True)
+        quoted_path = json.dumps(path, ensure_ascii=True)
+        raise PathError(f"cannot inspect {quoted_path}: {code} ({reason})") from error
 
 
 def inspect_path(commands: list[str], path_value: str | None = None,
-                 cwd: str | os.PathLike | None = None) -> dict:
-    """Inspect ordered PATH entries relative to cwd without executing candidates."""
+                 cwd: str | os.PathLike | None = None, *, explain: bool = False) -> dict:
+    """Inspect PATH; optionally include existing candidates rejected by lookup."""
     if os.name != "posix":
         raise PathError("this version supports POSIX systems (macOS and Linux)")
     if not isinstance(commands, list) or not 1 <= len(commands) <= MAX_COMMANDS:
@@ -78,12 +82,22 @@ def inspect_path(commands: list[str], path_value: str | None = None,
         matches = []
         identities = {}
         shadowed = []
+        rejected = []
         for entry in entries:
             if entry["state"] != "directory":
                 continue
             candidate = os.path.join(entry["directory"], name)
             metadata = _stat(candidate)
-            if metadata is None or not stat.S_ISREG(metadata.st_mode) or not os.access(candidate, os.X_OK):
+            if metadata is None:
+                continue
+            reason = None
+            if not stat.S_ISREG(metadata.st_mode):
+                reason = "not_regular_file"
+            elif not os.access(candidate, os.X_OK):
+                reason = "not_executable"
+            if reason is not None:
+                if explain:
+                    rejected.append({"entry_index": entry["index"], "path": candidate, "reason": reason})
                 continue
             identity = (metadata.st_dev, metadata.st_ino)
             duplicate = identities.get(identity)
@@ -92,13 +106,16 @@ def inspect_path(commands: list[str], path_value: str | None = None,
                     shadowed.append(candidate)
                 identities[identity] = entry["index"]
             matches.append({"entry_index": entry["index"], "path": candidate, "duplicate_of": duplicate})
-        results.append({
+        result = {
             "name": name,
             "selected": matches[0]["path"] if matches else None,
             "matches": matches,
             "distinct_matches": len(identities),
             "shadowed": shadowed,
-        })
+        }
+        if explain:
+            result["rejected"] = rejected
+        results.append(result)
     missing_count = sum(result["selected"] is None for result in results)
     shadowed_count = sum(result["distinct_matches"] > 1 for result in results)
     return {

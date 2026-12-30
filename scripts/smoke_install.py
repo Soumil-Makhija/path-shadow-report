@@ -44,15 +44,29 @@ def main():
             )
             fixture.chmod(0o755)
             fixtures.append(fixture)
+        rejected_bins = [cwd / "nonexecutable", cwd / "directory"]
+        for bin_directory in rejected_bins:
+            bin_directory.mkdir()
+        rejected_file = rejected_bins[0] / "demo"
+        rejected_file.write_bytes(b"This file must never be executed.\n")
+        rejected_file.chmod(0o644)
+        (rejected_bins[1] / "demo").mkdir()
         originals = {path: snapshot(path) for path in fixtures}
+        originals[rejected_file] = snapshot(rejected_file)
         for label, command in entry_points:
-            for case, path_value, name, expected_code in (
-                ("shadow", ":".join(map(str, bins)), "demo", 1),
-                ("unique", str(bins[0]), "demo", 0),
-                ("invalid", str(bins[0]), "../outside", 2),
+            for case, directories, name, expected_code, explain in (
+                ("shadow", bins, "demo", 1, False),
+                ("unique", bins[:1], "demo", 0, False),
+                ("invalid", bins[:1], "../outside", 2, False),
+                ("explain", rejected_bins + bins[:1], "demo", 0, True),
+                ("rejected_missing", rejected_bins, "demo", 1, True),
             ):
+                path_value = ":".join(map(str, directories))
+                arguments = ["--path", path_value, "--cwd", str(cwd), "--format", "json", name]
+                if explain:
+                    arguments.append("--explain")
                 result = subprocess.run(
-                    command + ["--path", path_value, "--cwd", str(cwd), "--format", "json", name],
+                    command + arguments,
                     cwd=cwd,
                     env=environment,
                     capture_output=True,
@@ -72,24 +86,32 @@ def main():
                 else:
                     require(not result.stderr.strip(), f"{context}: unexpected stderr")
                     report = json.loads(result.stdout)
-                    count = 2 if case == "shadow" else 1
+                    count = 2 if case == "shadow" else 0 if case == "rejected_missing" else 1
+                    missing = case == "rejected_missing"
+                    issues = case in ("shadow", "rejected_missing")
                     require(report["schema_version"] == 1, f"{context}: wrong schema")
                     require(report["cwd"] == str(cwd), f"{context}: wrong cwd")
-                    require(report["entry_count"] == count, f"{context}: wrong entry count")
-                    require(report["missing_count"] == 0, f"{context}: unexpected missing command")
+                    require(report["entry_count"] == len(directories), f"{context}: wrong entry count")
+                    require(report["missing_count"] == int(missing), f"{context}: wrong missing count")
                     require(report["shadowed_count"] == (1 if case == "shadow" else 0),
                             f"{context}: wrong shadow count")
-                    require(report["has_issues"] is (case == "shadow"), f"{context}: wrong issue flag")
+                    require(report["has_issues"] is issues, f"{context}: wrong issue flag")
+                    offset = 2 if explain else 0
                     expected_command = {
                         "name": "demo",
-                        "selected": str(fixtures[0]),
+                        "selected": None if missing else str(fixtures[0]),
                         "matches": [
-                            {"entry_index": index, "path": str(fixtures[index]), "duplicate_of": None}
+                            {"entry_index": index + offset, "path": str(fixtures[index]), "duplicate_of": None}
                             for index in range(count)
                         ],
                         "distinct_matches": count,
                         "shadowed": [str(fixtures[1])] if case == "shadow" else [],
                     }
+                    if explain:
+                        expected_command["rejected"] = [
+                            {"entry_index": index, "path": str(rejected_bins[index] / "demo"), "reason": reason}
+                            for index, reason in enumerate(("not_executable", "not_regular_file"))
+                        ]
                     require(report["commands"] == [expected_command], f"{context}: unexpected matches")
                 checked += 1
     print(f"{checked} installed CLI cases passed outside the checkout.")

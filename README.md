@@ -35,6 +35,21 @@ distinct shadows; **1** means a missing command or a distinct shadow; **2** mean
 invalid arguments, unsupported platform, a limit or an I/O error. Stdout contains
 only the report.
 
+## Explain a skipped candidate
+
+Use `--explain` to diagnose a command that exists on disk but is skipped during
+lookup. For example, continue the synthetic demo above:
+
+```sh
+chmod 644 "$d/bin1/demo"
+.venv/bin/path-shadow-report --path "$d/bin1:$d/bin2" --explain demo
+```
+
+This exits **0**, selects `bin2/demo`, and reports that PATH entry 0 was skipped
+because `bin1/demo` is not executable. Directories and other non-regular files
+are reported as `not a regular file`. The flag works with text and JSON reports;
+it does not change command selection, shadow detection or exit codes.
+
 ## Resolution rules
 
 `--path` defaults to the environment's `PATH`; an unset default is an error.
@@ -47,6 +62,7 @@ expansion and no normalization of `..`, which can change meaning with symlinks.
 Candidates must resolve to regular files and pass `os.access(..., X_OK)`.
 Symlinks are followed. Missing files, broken links and paths through non-directory
 components are skipped; other I/O failures return 2 without a partial report.
+The error diagnostic includes the escaped path and operating-system error code.
 The first executable match wins. Aliases and hard links with the same device and
 inode are reported as duplicates, not shadows. Distinct copies are shadows even
 when their contents are identical.
@@ -70,6 +86,15 @@ that same physical file. `shadowed` lists one first path for each distinct
 alternative file. Reports contain machine-specific paths. Text quotes control
 characters safely; JSON uses ASCII-safe escaping.
 
+With `--explain`, each command also has a `rejected` list in PATH order. Each
+item contains `entry_index`, `path` and a `reason` of `not_executable` or
+`not_regular_file`. Symlinks use their target's type and executable status.
+Missing candidates and broken links are omitted. Rejected candidates can appear
+before or after the selected match and do not count as shadows. Without the
+flag, the `rejected` field is absent, preserving the original schema version 1
+output. Filesystem errors still abort the report instead of being classified
+as rejected candidates.
+
 This checks filesystem candidates, not aliases, functions, builtins, shell hash
 caches or `PATHEXT`. It does not inspect contents or guarantee a command will
 run successfully. Use a stable local filesystem: there is no snapshot guarantee
@@ -85,5 +110,5 @@ python -m pip check
 ```
 
 The smoke check tests both installed entry points from a temporary directory and
-checks fixture bytes and modification times. CI runs Ubuntu on Python 3.11/3.14
-and macOS on Python 3.14.
+checks fixture bytes and modification times, including explanations for skipped
+candidates. CI runs Ubuntu on Python 3.11/3.14 and macOS on Python 3.14.
